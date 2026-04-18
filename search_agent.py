@@ -1,8 +1,9 @@
 import asyncio
 from crawl4ai import AsyncWebCrawler
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlparse
+from typing import Optional
 
 from google_search import crawl_google_search
 
@@ -16,6 +17,56 @@ class ToolDefinition:
 
     def to_dict(self):
         return {"type": self.type, "function": self.function}
+
+
+@dataclass
+class PageContent:
+    """Represents extracted content from a single page."""
+    url: str
+    source: str
+    content: str
+
+
+@dataclass
+class PageFetchResult:
+    """Result from fetching a single page."""
+    url: str
+    source: str
+    success: bool
+    content: Optional[str] = None
+    warning: Optional[str] = None
+
+
+@dataclass
+class SearchResponse:
+    """Response model for search operations."""
+    content: str
+    warnings: list[str] = field(default_factory=list)
+    is_complete: bool = False
+
+    def to_dict(self) -> dict:
+        """Convert to dict for compatibility."""
+        return {
+            "content": self.content,
+            "warnings": self.warnings,
+            "is_complete": self.is_complete,
+        }
+
+
+@dataclass
+class FetchResponse:
+    """Response model for fetch operations."""
+    content: str
+    warnings: list[str] = field(default_factory=list)
+    is_complete: bool = False
+
+    def to_dict(self) -> dict:
+        """Convert to dict for compatibility."""
+        return {
+            "content": self.content,
+            "warnings": self.warnings,
+            "is_complete": self.is_complete,
+        }
 
 
 # Tool definitions for Ollama
@@ -252,7 +303,7 @@ def is_content_sufficient(content: str, min_length: int = 200) -> tuple[bool, st
     return True, "Content sufficient"
 
 
-async def deep_search_internet(query: str, max_pages: int = 3) -> dict:
+async def deep_search_internet(query: str, max_pages: int = 3) -> SearchResponse:
     """
     Fast search focused on getting real content, not meta pages.
     Uses multiple search strategies to find results.
@@ -262,12 +313,12 @@ async def deep_search_internet(query: str, max_pages: int = 3) -> dict:
         max_pages: Maximum number of content pages to visit (3 is good for speed)
 
     Returns:
-        Dict with 'content', 'warnings', and 'is_complete' keys
+        SearchResponse with content, warnings, and completion status
     """
     try:
         visited_urls = set()
-        all_content = []
-        warnings = []
+        all_content: list[PageContent] = []
+        warnings: list[str] = []
 
         found_urls = []
 
@@ -279,24 +330,24 @@ async def deep_search_internet(query: str, max_pages: int = 3) -> dict:
             warnings.append(f"⚠️  Search failed: {str(e)}")
 
         if not found_urls:
-            return {
-                "content": "❌ Could not find search results. Try a different query or check your internet connection.",
-                "warnings": ["No search results found"],
-                "is_complete": False,
-            }
+            return SearchResponse(
+                content="❌ Could not find search results. Try a different query or check your internet connection.",
+                warnings=["No search results found"],
+                is_complete=False,
+            )
 
         async with AsyncWebCrawler() as crawler:
-            # Step 2: Visit top pages (fast and focused)
-            failed_fetches = 0
-            for i, url in enumerate(found_urls[:max_pages], 1):
+            # Step 2: Visit top pages in parallel (fast and focused)
+            async def fetch_page(url: str, index: int) -> Optional[PageFetchResult]:
+                """Fetch a single page asynchronously."""
                 if url in visited_urls:
-                    continue
-
+                    return None
+                
                 visited_urls.add(url)
-
+                
                 try:
                     domain = urlparse(url).netloc.replace("www.", "")
-                    print(f"   📖 [{i}] Fetching {domain}...", flush=True)
+                    print(f"   📖 [{index}] Fetching {domain}...", flush=True)
 
                     page_result = await crawler.arun(url=url, bypass_cache=True)
 
@@ -307,20 +358,60 @@ async def deep_search_internet(query: str, max_pages: int = 3) -> dict:
                         is_sufficient, quality_msg = is_content_sufficient(content)
 
                         if is_sufficient:
-                            all_content.append(
-                                {"url": url, "source": domain, "content": content}
+                            return PageFetchResult(
+                                url=url,
+                                source=domain,
+                                content=content,
+                                success=True,
                             )
                         else:
-                            warnings.append(f"⚠️  {domain}: {quality_msg}")
-                            failed_fetches += 1
+                            return PageFetchResult(
+                                url=url,
+                                source=domain,
+                                success=False,
+                                warning=f"⚠️  {domain}: {quality_msg}",
+                            )
                     else:
-                        warnings.append(f"⚠️  {domain}: No content extracted")
-                        failed_fetches += 1
+                        return PageFetchResult(
+                            url=url,
+                            source=domain,
+                            success=False,
+                            warning=f"⚠️  {domain}: No content extracted",
+                        )
 
                 except Exception as e:
-                    warnings.append(f"⚠️  URL fetch failed: {str(e)}")
-                    failed_fetches += 1
+                    domain = urlparse(url).netloc.replace("www.", "")
+                    return PageFetchResult(
+                        url=url,
+                        source=domain,
+                        success=False,
+                        warning=f"⚠️  URL fetch failed: {str(e)}",
+                    )
+
+            # Fetch all pages in parallel
+            fetch_tasks = [
+                fetch_page(url, i)
+                for i, url in enumerate(found_urls[:max_pages], 1)
+            ]
+            
+            results = await asyncio.gather(*fetch_tasks)
+
+            # Process results
+            failed_fetches = 0
+            for result in results:
+                if result is None:
                     continue
+                
+                if result.success and result.content:
+                    all_content.append(PageContent(
+                        url=result.url,
+                        source=result.source,
+                        content=result.content,
+                    ))
+                else:
+                    if result.warning:
+                        warnings.append(result.warning)
+                    failed_fetches += 1
 
             # Check if results are complete
             is_complete = len(all_content) >= max_pages and failed_fetches == 0
@@ -330,46 +421,46 @@ async def deep_search_internet(query: str, max_pages: int = 3) -> dict:
                 result_text = f"**Search Results for '{query}':**\n\n"
 
                 for i, item in enumerate(all_content, 1):
-                    result_text += f"**[{i}] {item['source']}**\n"
-                    result_text += f"{item['content']}\n\n"
-                    result_text += f"[Source: {item['url']}]\n\n"
+                    result_text += f"**[{i}] {item.source}**\n"
+                    result_text += f"{item.content}\n\n"
+                    result_text += f"[Source: {item.url}]\n\n"
 
-                return {
-                    "content": result_text,
-                    "warnings": warnings,
-                    "is_complete": is_complete,
-                }
+                return SearchResponse(
+                    content=result_text,
+                    warnings=warnings,
+                    is_complete=is_complete,
+                )
             else:
-                return {
-                    "content": f"Could not retrieve detailed results for: {query}",
-                    "warnings": warnings,
-                    "is_complete": False,
-                }
+                return SearchResponse(
+                    content=f"Could not retrieve detailed results for: {query}",
+                    warnings=warnings,
+                    is_complete=False,
+                )
 
     except Exception as e:
-        return {
-            "content": f"Search error: {str(e)}",
-            "warnings": [f"Search exception: {str(e)}"],
-            "is_complete": False,
-        }
+        return SearchResponse(
+            content=f"Search error: {str(e)}",
+            warnings=[f"Search exception: {str(e)}"],
+            is_complete=False,
+        )
 
 
-async def search_internet(query: str, num_results: int = 10) -> dict:
+async def search_internet(query: str, num_results: int = 5) -> SearchResponse:
     """
     Backward compatible search function wrapper.
     Uses fast, focused deep search.
 
     Args:
         query: The search query
-        num_results: Number of results to fetch (capped at 3 for speed)
+        num_results: Number of results to fetch (capped at 5 for speed)
 
     Returns:
-        Dict with search results, warnings, and completion status
+        SearchResponse with search results and completion status
     """
-    return await deep_search_internet(query, max_pages=min(num_results, 3))
+    return await deep_search_internet(query, max_pages=min(num_results, 5))
 
 
-async def fetch_content(url: str) -> dict:
+async def fetch_content(url: str) -> FetchResponse:
     """
     Fetch and extract content from a URL using Crawl4AI.
     Validates that URL is real before fetching.
@@ -378,15 +469,15 @@ async def fetch_content(url: str) -> dict:
         url: The URL to fetch (must be a real, valid URL)
 
     Returns:
-        Dict with 'content', 'warnings', and 'is_complete' keys
+        FetchResponse with content, warnings, and completion status
     """
     # Validate URL first
     if not validate_url(url):
-        return {
-            "content": f"❌ Invalid or suspicious URL: {url}\n\nURLs must:\n- Start with http:// or https://\n- Have a valid domain\n- Not be made up or fabricated",
-            "warnings": ["Invalid URL format"],
-            "is_complete": False,
-        }
+        return FetchResponse(
+            content=f"❌ Invalid or suspicious URL: {url}\n\nURLs must:\n- Start with http:// or https://\n- Have a valid domain\n- Not be made up or fabricated",
+            warnings=["Invalid URL format"],
+            is_complete=False,
+        )
 
     try:
         async with AsyncWebCrawler() as crawler:
@@ -403,24 +494,24 @@ async def fetch_content(url: str) -> dict:
                 if not is_sufficient:
                     warnings.append(f"⚠️  Content quality: {quality_msg}")
 
-                return {
-                    "content": f"**Content from {source}:**\n\n{content}\n\n[Source: {url}]",
-                    "warnings": warnings,
-                    "is_complete": is_sufficient,
-                }
+                return FetchResponse(
+                    content=f"**Content from {source}:**\n\n{content}\n\n[Source: {url}]",
+                    warnings=warnings,
+                    is_complete=is_sufficient,
+                )
             else:
-                return {
-                    "content": f"Could not fetch content from {url}",
-                    "warnings": ["Failed to extract content"],
-                    "is_complete": False,
-                }
+                return FetchResponse(
+                    content=f"Could not fetch content from {url}",
+                    warnings=["Failed to extract content"],
+                    is_complete=False,
+                )
 
     except Exception as e:
-        return {
-            "content": f"Error fetching {url}: {str(e)}",
-            "warnings": [f"Fetch error: {str(e)}"],
-            "is_complete": False,
-        }
+        return FetchResponse(
+            content=f"Error fetching {url}: {str(e)}",
+            warnings=[f"Fetch error: {str(e)}"],
+            is_complete=False,
+        )
 
 
 def web_search(query: str) -> str:
@@ -437,7 +528,7 @@ def web_search(query: str) -> str:
     - Never synthesize links that weren't found in searches
     """
     try:
-        result = asyncio.run(search_internet(query))
+        result: SearchResponse = asyncio.run(search_internet(query))
 
         # Format result as string with warnings if needed
         output = ""
@@ -447,18 +538,18 @@ def web_search(query: str) -> str:
         output += "  ✓ No fabricated or made-up URLs\n"
         output += "  ✓ All sources are verified and real\n\n"
 
-        if result.get("warnings"):
+        if result.warnings:
             output += "⚠️  **Search Quality Notice:**\n"
-            for warning in result["warnings"]:
+            for warning in result.warnings:
                 output += f"  {warning}\n"
             output += "\n"
 
-        if not result.get("is_complete"):
+        if not result.is_complete:
             output += "❌ **WARNING: Search results may be incomplete.**\n"
             output += "   Some pages failed to load or had insufficient content.\n"
             output += "   Consider refining your search query for better results.\n\n"
 
-        output += result.get("content", "")
+        output += result.content
 
         return output
     except Exception as e:
@@ -478,7 +569,7 @@ def web_fetch(url: str) -> str:
     - Reject any URL that looks suspicious or invalid
     """
     try:
-        result = asyncio.run(fetch_content(url))
+        result: FetchResponse = asyncio.run(fetch_content(url))
 
         # Format result as string with warnings if needed
         output = ""
@@ -487,18 +578,18 @@ def web_fetch(url: str) -> str:
         output += f"  ✓ Fetching from verified URL: {url}\n"
         output += "  ✓ Content properly attributed\n\n"
 
-        if result.get("warnings"):
+        if result.warnings:
             output += "⚠️  **Content Quality Notice:**\n"
-            for warning in result["warnings"]:
+            for warning in result.warnings:
                 output += f"  {warning}\n"
             output += "\n"
 
-        if not result.get("is_complete"):
+        if not result.is_complete:
             output += (
                 "⚠️  **WARNING: Content may be incomplete or of poor quality.**\n\n"
             )
 
-        output += result.get("content", "")
+        output += result.content
 
         return output
     except Exception as e:

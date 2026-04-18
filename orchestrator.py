@@ -3,10 +3,55 @@
 Conversation Orchestrator
 Handles core conversation logic independent of any UI framework.
 Yields events that any frontend can consume and display.
+Uses vector DB for storing and retrieving search results (RAG).
 """
 
-from ollama import chat
+from dataclasses import dataclass
+from typing import Optional, Any
+from ollama import chat, Message
 from search_agent import web_search, web_fetch, web_search_tool, web_fetch_tool
+from vector_store import get_vector_store
+
+
+@dataclass
+class Event:
+    """Event emitted by the orchestrator."""
+    type: str  # turn, thinking, content, tool_calls, tool_result, content_warnings, followup, error
+    data: Any
+
+    def to_dict(self) -> dict:
+        """Convert to dict for JSON serialization."""
+        return {"type": self.type, "data": self.data}
+
+
+@dataclass
+class ToolResult:
+    """Result from executing a tool."""
+    tool_name: str
+    args: dict
+    result: str
+    success: bool = True
+    error: Optional[str] = None
+
+
+@dataclass
+class ContextChunk:
+    """A chunk retrieved from the vector store."""
+    content: str
+    source: str
+    url: str
+    similarity: float
+    query: str = ""
+    timestamp: str = ""
+
+
+@dataclass
+class SearchResultSummary:
+    """Summary of a search operation for internal tracking."""
+    query: str
+    tool: str  # "web_search" or "web_fetch"
+    source: str
+    timestamp: str = ""
 
 
 SYSTEM_RULES = """## CRITICAL CITATION AND LINK RULES
@@ -45,15 +90,27 @@ Remember: Factual accuracy depends on proper citations. Users trust you to only 
 class Orchestrator:
     """Core conversation orchestrator independent of UI."""
 
-    def __init__(self, model="qwen3.5:4b"):
+    def __init__(self, model="qwen3.5:4b", use_rag: bool = True):
+        """
+        Initialize the orchestrator.
+        
+        Args:
+            model: The model to use (default: qwen3.5:4b)
+            use_rag: Whether to use RAG with vector DB (True) or raw data in messages (False)
+        """
         self.model = model
-        self.messages = []
+        self.use_rag = use_rag  # Flag to switch between RAG and raw storage
+        self.messages: list[Message] = []
         self.available_tools = {"web_search": web_search, "web_fetch": web_fetch}
         self.turn_count = 0
+        self.vector_store = get_vector_store() if use_rag else None  # Only init if using RAG
+        self.current_query: Optional[str] = None  # Track current user query for context
+        self.search_results_summary: list[SearchResultSummary] = []  # Track what was searched this turn
 
     def process_input(self, user_input: str):
         """
         Process user input and yield events for the frontend to handle.
+        Uses vector DB for storing and retrieving search results (RAG).
         
         Yields events as a dict with 'type' and 'data' keys:
         - {"type": "turn", "data": turn_count}
@@ -66,18 +123,20 @@ class Orchestrator:
         - {"type": "error", "data": error_message}
         """
         # Add user message to history
-        self.messages.append({"role": "user", "content": user_input})
+        self.messages.append(Message(role="user", content=user_input))
         self.turn_count += 1
+        self.current_query = user_input
+        self.search_results_summary = []
 
-        yield {"type": "turn", "data": self.turn_count}
+        yield Event(type="turn", data=self.turn_count).to_dict()
 
         try:
             # Prepare messages with system rules injected on first turn
             messages_to_send = self.messages.copy()
             if self.turn_count == 1:
                 messages_to_send = [
-                    {"role": "system", "content": SYSTEM_RULES},
-                    {"role": "user", "content": user_input},
+                    Message(role="system", content=SYSTEM_RULES),
+                    Message(role="user", content=user_input),
                 ]
 
             # Call Ollama with streaming enabled
@@ -99,13 +158,13 @@ class Orchestrator:
                 if chunk["message"].get("thinking"):
                     thinking_text = chunk["message"]["thinking"]
                     full_thinking += thinking_text
-                    yield {"type": "thinking", "data": thinking_text}
+                    yield Event(type="thinking", data=thinking_text).to_dict()
 
                 # Yield content chunks as they arrive
                 if chunk["message"].get("content"):
                     content = chunk["message"]["content"]
                     full_response_content += content
-                    yield {"type": "content", "data": content}
+                    yield Event(type="content", data=content).to_dict()
 
                 # Collect tool calls (can't stream these)
                 if chunk["message"].get("tool_calls"):
@@ -114,57 +173,89 @@ class Orchestrator:
             # Save the initial assistant response to messages
             if full_response_content or tool_calls:
                 self.messages.append(
-                    {
-                        "role": "assistant",
-                        "content": full_response_content
+                    Message(
+                        role="assistant",
+                        content=full_response_content
                         if full_response_content
                         else "[Tool calls made]",
-                    }
+                    )
                 )
 
             # Handle and execute tool calls if any
             if tool_calls:
-                yield {"type": "tool_calls", "data": tool_calls}
+                yield Event(type="tool_calls", data=tool_calls).to_dict()
 
                 # Execute tools and collect results
-                all_tool_results = []
+                all_tool_results: list[ToolResult] = []
                 for tool_call in tool_calls:
                     function_to_call = self.available_tools.get(tool_call.function.name)
                     if function_to_call:
                         args = tool_call.function.arguments
                         result = function_to_call(**args)
-                        all_tool_results.append(result)
                         
-                        yield {
-                            "type": "tool_result",
-                            "data": {"tool": tool_call.function.name, "result": result},
-                        }
-                        
-                        # Add tool result to messages
-                        self.messages.append(
-                            {
-                                "role": "tool",
-                                "content": str(result),
-                                "tool_name": tool_call.function.name,
-                            }
+                        tool_result = ToolResult(
+                            tool_name=tool_call.function.name,
+                            args=args,
+                            result=result,
+                            success=True,
                         )
+                        all_tool_results.append(tool_result)
+                        
+                        yield Event(
+                            type="tool_result",
+                            data={"tool": tool_call.function.name, "result": result}
+                        ).to_dict()
+                        
+                        if self.use_rag:
+                            # Store result in vector DB instead of directly in messages
+                            self._store_tool_result(tool_result)
+                            # Add only summary to messages
+                            summary = self._summarize_tool_result(tool_result)
+                        else:
+                            # Use raw data - store full result in messages
+                            summary = result
+                        
+                        if summary:
+                            self.messages.append(
+                                Message(
+                                    role="tool",
+                                    content=summary,
+                                    tool_name=tool_call.function.name,
+                                )
+                            )
                     else:
                         error_msg = f"Tool {tool_call.function.name} not found"
+                        tool_result = ToolResult(
+                            tool_name=tool_call.function.name,
+                            args=tool_call.function.arguments,
+                            result=error_msg,
+                            success=False,
+                            error=error_msg,
+                        )
+                        all_tool_results.append(tool_result)
                         self.messages.append(
-                            {
-                                "role": "tool",
-                                "content": error_msg,
-                                "tool_name": tool_call.function.name,
-                            }
+                            Message(
+                                role="tool",
+                                content=error_msg,
+                                tool_name=tool_call.function.name,
+                            )
                         )
 
                 # Yield content warnings
-                yield {"type": "content_warnings", "data": all_tool_results}
+                yield Event(
+                    type="content_warnings",
+                    data=[r.result for r in all_tool_results]
+                ).to_dict()
 
                 # Get follow-up response after tool calls
-                follow_up_messages = [
-                    {"role": "system", "content": SYSTEM_RULES}
-                ] + self.messages
+                # Either retrieve from vector DB (RAG) or use raw data
+                if self.use_rag:
+                    follow_up_messages = self._prepare_follow_up_messages()
+                else:
+                    # Use raw approach - just add system rules and existing messages
+                    follow_up_messages = [
+                        Message(role="system", content=SYSTEM_RULES)
+                    ] + self.messages.copy()
 
                 follow_up_stream = chat(
                     model=self.model,
@@ -179,16 +270,16 @@ class Orchestrator:
                     if chunk["message"].get("content"):
                         content = chunk["message"]["content"]
                         follow_up_content += content
-                        yield {"type": "followup", "data": content}
+                        yield Event(type="followup", data=content).to_dict()
 
                 if follow_up_content:
                     # Store final message
                     self.messages.append(
-                        {"role": "assistant", "content": follow_up_content}
+                        Message(role="assistant", content=follow_up_content)
                     )
 
         except Exception as e:
-            yield {"type": "error", "data": str(e)}
+            yield Event(type="error", data=str(e)).to_dict()
 
     def get_messages(self):
         """Get the current message history."""
@@ -202,3 +293,153 @@ class Orchestrator:
     def get_turn_count(self):
         """Get the current turn count."""
         return self.turn_count
+
+    def _store_tool_result(self, tool_result: ToolResult) -> None:
+        """
+        Store tool result in vector DB for RAG retrieval.
+        Only called when use_rag=True.
+        
+        Args:
+            tool_result: The tool result object
+        """
+        if not self.use_rag or not self.vector_store:
+            return
+            
+        try:
+            content = tool_result.result
+            
+            if not content or not tool_result.success:
+                return
+                
+            if tool_result.tool_name == "web_search":
+                query = tool_result.args.get("query", "")
+                if query:
+                    self.vector_store.store_search_result(
+                        query=query,
+                        url=f"search:{query}",
+                        content=content,
+                        source="web_search",
+                    )
+                    summary = SearchResultSummary(
+                        query=query,
+                        tool="web_search",
+                        source="web_search",
+                    )
+                    self.search_results_summary.append(summary)
+                    
+            elif tool_result.tool_name == "web_fetch":
+                url = tool_result.args.get("url", "")
+                if url:
+                    from urllib.parse import urlparse
+                    domain = urlparse(url).netloc.replace("www.", "")
+                    
+                    self.vector_store.store_search_result(
+                        query=self.current_query or "general",
+                        url=url,
+                        content=content,
+                        source=domain,
+                    )
+                    summary = SearchResultSummary(
+                        query=self.current_query or "general",
+                        tool="web_fetch",
+                        source=domain,
+                    )
+                    self.search_results_summary.append(summary)
+        except Exception as e:
+            print(f"Error storing tool result: {e}")
+
+    def _summarize_tool_result(self, tool_result: ToolResult) -> str:
+        """
+        Create a brief summary of tool result for messages.
+        
+        Args:
+            tool_result: The tool result object
+            
+        Returns:
+            Brief summary string
+        """
+        if tool_result.tool_name == "web_search":
+            query = tool_result.args.get("query", "")
+            summary = f"🔍 Web search for '{query}' (✓ Completed)"
+            return summary
+            
+        elif tool_result.tool_name == "web_fetch":
+            url = tool_result.args.get("url", "")
+            summary = f"📄 Fetched {url} (✓ Completed)"
+            return summary
+        
+        return ""
+
+    def _prepare_follow_up_messages(self) -> list[Message]:
+        """
+        Prepare messages for follow-up call by retrieving relevant context from vector DB.
+        
+        Returns:
+            List of message objects with injected context from vector DB
+        """
+        follow_up_messages = [
+            Message(role="system", content=SYSTEM_RULES)
+        ] + self.messages.copy()
+        
+        # Retrieve relevant chunks from vector DB based on current query
+        if self.current_query:
+            try:
+                relevant_chunks = self.vector_store.retrieve_relevant_chunks(
+                    query=self.current_query,
+                    num_results=3,
+                    similarity_threshold=0.3,
+                )
+                
+                if relevant_chunks:
+                    # Convert dicts to ContextChunk objects
+                    chunks: list[ContextChunk] = []
+                    for chunk_dict in relevant_chunks:
+                        chunk = ContextChunk(
+                            content=chunk_dict.get("content", ""),
+                            source=chunk_dict.get("source", "Unknown"),
+                            url=chunk_dict.get("url", ""),
+                            similarity=chunk_dict.get("similarity", 0),
+                            query=chunk_dict.get("query", ""),
+                            timestamp=chunk_dict.get("timestamp", ""),
+                        )
+                        chunks.append(chunk)
+                    
+                    # Inject relevant context before the follow-up response
+                    context_msg = self._format_context_message(chunks)
+                    follow_up_messages.append(
+                        Message(
+                            role="user",
+                            content=context_msg,
+                        )
+                    )
+            except Exception as e:
+                print(f"Error retrieving context: {e}")
+        
+        return follow_up_messages
+
+    def _format_context_message(self, chunks: list[ContextChunk]) -> str:
+        """
+        Format retrieved chunks as a context message for the model.
+        
+        Args:
+            chunks: List of retrieved context chunks
+            
+        Returns:
+            Formatted context message
+        """
+        if not chunks:
+            return ""
+        
+        context = "📚 **Retrieved Relevant Context from Sources:**\n\n"
+        
+        seen_urls = set()
+        for chunk in chunks:
+            # Avoid duplicate sources
+            if chunk.url not in seen_urls:
+                seen_urls.add(chunk.url)
+                context += f"**From {chunk.source}** (Relevance: {chunk.similarity:.1%})\n"
+                context += f"{chunk.content}\n"
+                context += f"[Source: {chunk.url}]\n\n"
+        
+        context += "\nUse this context to provide accurate, cited responses."
+        return context
