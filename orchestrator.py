@@ -90,7 +90,7 @@ Remember: Factual accuracy depends on proper citations. Users trust you to only 
 class Orchestrator:
     """Core conversation orchestrator independent of UI."""
 
-    def __init__(self, model="qwen3.5:4b", use_rag: bool = True):
+    def __init__(self, model="qwen3.5:4b", use_rag: bool = False):
         """
         Initialize the orchestrator.
         

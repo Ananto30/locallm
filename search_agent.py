@@ -8,6 +8,7 @@ from typing import Optional
 from google_search import crawl_google_search
 
 
+
 @dataclass
 class ToolDefinition:
     """Tool definition for Ollama"""
@@ -22,6 +23,7 @@ class ToolDefinition:
 @dataclass
 class PageContent:
     """Represents extracted content from a single page."""
+
     url: str
     source: str
     content: str
@@ -30,6 +32,7 @@ class PageContent:
 @dataclass
 class PageFetchResult:
     """Result from fetching a single page."""
+
     url: str
     source: str
     success: bool
@@ -40,6 +43,7 @@ class PageFetchResult:
 @dataclass
 class SearchResponse:
     """Response model for search operations."""
+
     content: str
     warnings: list[str] = field(default_factory=list)
     is_complete: bool = False
@@ -56,6 +60,7 @@ class SearchResponse:
 @dataclass
 class FetchResponse:
     """Response model for fetch operations."""
+
     content: str
     warnings: list[str] = field(default_factory=list)
     is_complete: bool = False
@@ -342,9 +347,9 @@ async def deep_search_internet(query: str, max_pages: int = 3) -> SearchResponse
                 """Fetch a single page asynchronously."""
                 if url in visited_urls:
                     return None
-                
+
                 visited_urls.add(url)
-                
+
                 try:
                     domain = urlparse(url).netloc.replace("www.", "")
                     print(f"   📖 [{index}] Fetching {domain}...", flush=True)
@@ -390,10 +395,9 @@ async def deep_search_internet(query: str, max_pages: int = 3) -> SearchResponse
 
             # Fetch all pages in parallel
             fetch_tasks = [
-                fetch_page(url, i)
-                for i, url in enumerate(found_urls[:max_pages], 1)
+                fetch_page(url, i) for i, url in enumerate(found_urls[:max_pages], 1)
             ]
-            
+
             results = await asyncio.gather(*fetch_tasks)
 
             # Process results
@@ -401,13 +405,15 @@ async def deep_search_internet(query: str, max_pages: int = 3) -> SearchResponse
             for result in results:
                 if result is None:
                     continue
-                
+
                 if result.success and result.content:
-                    all_content.append(PageContent(
-                        url=result.url,
-                        source=result.source,
-                        content=result.content,
-                    ))
+                    all_content.append(
+                        PageContent(
+                            url=result.url,
+                            source=result.source,
+                            content=result.content,
+                        )
+                    )
                 else:
                     if result.warning:
                         warnings.append(result.warning)

@@ -15,7 +15,7 @@ from cli_display import CLIDisplay
 class ChatApp:
     """CLI interface for the conversation orchestrator."""
 
-    def __init__(self, model="qwen3.5:4b", use_rag: bool = True):
+    def __init__(self, model="qwen3.5:9b", use_rag: bool = False):
         """
         Initialize the chat app.
         

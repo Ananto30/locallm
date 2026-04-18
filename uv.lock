@@ -1622,6 +1622,7 @@ dependencies = [
     { name = "chromadb" },
     { name = "crawl4ai" },
     { name = "ollama" },
+    { name = "rich" },
 ]
 
 [package.metadata]
@@ -1629,6 +1630,7 @@ requires-dist = [
     { name = "chromadb", specifier = ">=1.5.8" },
     { name = "crawl4ai", specifier = ">=0.8.6" },
     { name = "ollama", specifier = ">=0.6.1" },
+    { name = "rich", specifier = ">=15.0.0" },
 ]
 
 [[package]]
