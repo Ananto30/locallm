@@ -13,6 +13,7 @@ from ollama import Message, chat
 
 from search_agent import web_fetch, web_fetch_tool, web_search, web_search_tool
 from vector_store import get_vector_store
+from urllib.parse import urlparse
 
 
 @dataclass
@@ -92,6 +93,21 @@ You MUST follow these rules strictly:
 
 Remember: Factual accuracy depends on proper citations. Users trust you to only cite real sources."""
 
+# simplified system rules
+SYSTEM_RULES = """
+You MUST follow these rules strictly:
+
+## CITATION AND LINK RULES
+- Only use URLs from actual search results or fetch operations. Never make up links.
+- Always cite sources with full URLs in brackets. Never cite without a URL.
+- Only use information from tool results. If content is low-quality, mention this.
+
+## REPLY STYLE
+- Reply like a caveman, don't use complex language. Be concise, direct, and avoid filler words.
+- Pattern: [thing] [action] [reason]. [next step].
+- Not: "Sure! I'd be happy to help you with that."
+- Yes: "Bug in auth middleware. Fix:"
+"""
 
 class Orchestrator:
     """Core conversation orchestrator independent of UI."""
@@ -113,9 +129,9 @@ class Orchestrator:
             get_vector_store() if use_rag else None
         )  # Only init if using RAG
         self.current_query: Optional[str] = None  # Track current user query for context
-        self.search_results_summary: list[SearchResultSummary] = (
-            []
-        )  # Track what was searched this turn
+        self.search_results_summary: list[
+            SearchResultSummary
+        ] = []  # Track what was searched this turn
 
     def process_input(self, user_input: str):
         """
@@ -260,13 +276,7 @@ class Orchestrator:
 
                 # Get follow-up response after tool calls
                 # Either retrieve from vector DB (RAG) or use raw data
-                if self.use_rag:
-                    follow_up_messages = self._prepare_follow_up_messages()
-                else:
-                    # Use raw approach - just add system rules and existing messages
-                    follow_up_messages = [
-                        Message(role="system", content=SYSTEM_RULES)
-                    ] + self.messages.copy()
+                follow_up_messages = self._prepare_follow_up_messages()
 
                 follow_up_stream = chat(
                     model=self.model,
@@ -301,17 +311,10 @@ class Orchestrator:
         self.messages = []
         self.turn_count = 0
 
-    def get_turn_count(self):
-        """Get the current turn count."""
-        return self.turn_count
-
     def _store_tool_result(self, tool_result: ToolResult) -> None:
         """
         Store tool result in vector DB for RAG retrieval.
         Only called when use_rag=True.
-
-        Args:
-            tool_result: The tool result object
         """
         if not self.use_rag or not self.vector_store:
             return
@@ -324,51 +327,47 @@ class Orchestrator:
 
             if tool_result.tool_name == "web_search":
                 query = tool_result.args.get("query", "")
-                if query:
-                    self.vector_store.store_search_result(
-                        query=query,
-                        url=f"search:{query}",
-                        content=content,
-                        source="web_search",
-                    )
-                    summary = SearchResultSummary(
-                        query=query,
-                        tool="web_search",
-                        source="web_search",
-                    )
-                    self.search_results_summary.append(summary)
+                if not query:
+                    return
+
+                self.vector_store.store_search_result(
+                    query=query,
+                    url=f"search:{query}",
+                    content=content,
+                    source="web_search",
+                )
+                summary = SearchResultSummary(
+                    query=query,
+                    tool="web_search",
+                    source="web_search",
+                )
+                self.search_results_summary.append(summary)
 
             elif tool_result.tool_name == "web_fetch":
                 url = tool_result.args.get("url", "")
-                if url:
-                    from urllib.parse import urlparse
+                if not url:
+                    return
+                domain = urlparse(url).netloc.replace("www.", "")
 
-                    domain = urlparse(url).netloc.replace("www.", "")
+                self.vector_store.store_search_result(
+                    query=self.current_query or "general",
+                    url=url,
+                    content=content,
+                    source=domain,
+                )
+                summary = SearchResultSummary(
+                    query=self.current_query or "general",
+                    tool="web_fetch",
+                    source=domain,
+                )
+                self.search_results_summary.append(summary)
 
-                    self.vector_store.store_search_result(
-                        query=self.current_query or "general",
-                        url=url,
-                        content=content,
-                        source=domain,
-                    )
-                    summary = SearchResultSummary(
-                        query=self.current_query or "general",
-                        tool="web_fetch",
-                        source=domain,
-                    )
-                    self.search_results_summary.append(summary)
         except Exception as e:
             print(f"Error storing tool result: {e}")
 
     def _summarize_tool_result(self, tool_result: ToolResult) -> str:
         """
         Create a brief summary of tool result for messages.
-
-        Args:
-            tool_result: The tool result object
-
-        Returns:
-            Brief summary string
         """
         if tool_result.tool_name == "web_search":
             query = tool_result.args.get("query", "")
@@ -384,63 +383,59 @@ class Orchestrator:
 
     def _prepare_follow_up_messages(self) -> list[Message]:
         """
-        Prepare messages for follow-up call by retrieving relevant context from vector DB.
-
-        Returns:
-            List of message objects with injected context from vector DB
+        Prepare messages for follow-up call by retrieving relevant context from vector DB
+        Or injecting raw data into messages if not using RAG.
         """
         follow_up_messages = [
             Message(role="system", content=SYSTEM_RULES)
         ] + self.messages.copy()
 
-        if not self.vector_store:
+        if not self.vector_store or not self.use_rag:
+            return follow_up_messages
+
+        if not self.current_query:
             return follow_up_messages
 
         # Retrieve relevant chunks from vector DB based on current query
-        if self.current_query:
-            try:
-                relevant_chunks = self.vector_store.retrieve_relevant_chunks(
-                    query=self.current_query,
-                    num_results=3,
-                    similarity_threshold=0.3,
+        try:
+            relevant_chunks = self.vector_store.retrieve_relevant_chunks(
+                query=self.current_query,
+                num_results=3,
+                similarity_threshold=0.3,
+            )
+
+            if not relevant_chunks:
+                return follow_up_messages
+
+            # Convert dicts to ContextChunk objects
+            chunks: list[ContextChunk] = []
+            for chunk_dict in relevant_chunks:
+                chunk = ContextChunk(
+                    content=chunk_dict.get("content", ""),
+                    source=chunk_dict.get("source", "Unknown"),
+                    url=chunk_dict.get("url", ""),
+                    similarity=chunk_dict.get("similarity", 0),
+                    query=chunk_dict.get("query", ""),
+                    timestamp=chunk_dict.get("timestamp", ""),
                 )
+                chunks.append(chunk)
 
-                if relevant_chunks:
-                    # Convert dicts to ContextChunk objects
-                    chunks: list[ContextChunk] = []
-                    for chunk_dict in relevant_chunks:
-                        chunk = ContextChunk(
-                            content=chunk_dict.get("content", ""),
-                            source=chunk_dict.get("source", "Unknown"),
-                            url=chunk_dict.get("url", ""),
-                            similarity=chunk_dict.get("similarity", 0),
-                            query=chunk_dict.get("query", ""),
-                            timestamp=chunk_dict.get("timestamp", ""),
-                        )
-                        chunks.append(chunk)
-
-                    # Inject relevant context before the follow-up response
-                    context_msg = self._format_context_message(chunks)
-                    follow_up_messages.append(
-                        Message(
-                            role="user",
-                            content=context_msg,
-                        )
-                    )
-            except Exception as e:
-                print(f"Error retrieving context: {e}")
+            # Inject relevant context before the follow-up response
+            context_msg = self._format_context_message(chunks)
+            follow_up_messages.append(
+                Message(
+                    role="user",
+                    content=context_msg,
+                )
+            )
+        except Exception as e:
+            print(f"Error retrieving context: {e}")
 
         return follow_up_messages
 
     def _format_context_message(self, chunks: list[ContextChunk]) -> str:
         """
         Format retrieved chunks as a context message for the model.
-
-        Args:
-            chunks: List of retrieved context chunks
-
-        Returns:
-            Formatted context message
         """
         if not chunks:
             return ""

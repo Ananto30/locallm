@@ -102,12 +102,11 @@ class ChatApp:
     def run(self):
         """Main CLI loop"""
         self.display.display_welcome()
-        self.display.display_citation_rules()
 
         while True:
             try:
                 # Get user input
-                user_input = input("You: ").strip()
+                user_input = input("You> ").strip()
 
                 if not user_input:
                     continue
@@ -161,7 +160,7 @@ def main():
         "--model", default="qwen3.5:9b", help="Model to use (default: qwen3.5:9b)"
     )
     parser.add_argument(
-        "--no-rag", action="store_false", help="Disable RAG (use raw data in messages)"
+        "--no-rag", action="store_true", help="Disable RAG (use raw data in messages)"
     )
 
     args = parser.parse_args()

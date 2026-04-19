@@ -8,17 +8,6 @@ Handles all display and output functionality for the chat application.
 class CLIDisplay:
     """Manages all CLI display and output operations."""
 
-    def display_citation_rules(self):
-        """Display critical citation rules to the user"""
-        print("\n" + "=" * 70)
-        print("📌 CITATION & LINK RULES")
-        print("=" * 70)
-        print("\n✓ All links in responses must come from actual search results")
-        print("✓ No fabricated, made-up, or guessed URLs")
-        print("✓ Every claim with a link must cite the actual source")
-        print("✓ Invalid or suspicious URLs will be rejected")
-        print("\n" + "-" * 70 + "\n")
-
     def display_welcome(self):
         """Display welcome message and instructions"""
         print("\n" + "=" * 70)
@@ -27,6 +16,8 @@ class CLIDisplay:
         print("\n📝 Commands:")
         print("  /clear    - Clear conversation history")
         print("  /history  - Show conversation history")
+        print("  /mode     - Show current mode (RAG or Raw Data)")
+        print("  /toggle-rag - Toggle RAG mode on/off")
         print("  /exit     - Exit the application")
         print("\n💡 Just type your question to chat. Ollama will automatically search")
         print("   the internet if needed using Crawl4AI (no API keys required).\n")
@@ -39,6 +30,7 @@ class CLIDisplay:
     def display_thinking_start(self):
         """Display thinking indicator"""
         print("🧠 Thinking:", end="", flush=True)
+        print(" ", end="", flush=True)
 
     def display_thinking_chunk(self, text: str):
         """Display thinking chunk as it streams"""
@@ -46,7 +38,8 @@ class CLIDisplay:
 
     def display_assistant_start(self):
         """Display assistant response start"""
-        print("\n🤖 Assistant:", end="", flush=True)
+        print("\n🤖 Assistant>", end="", flush=True)
+        print(" ", end="", flush=True)
 
     def display_content_chunk(self, text: str):
         """Display content chunk as it streams"""
