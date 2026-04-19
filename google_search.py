@@ -1,7 +1,8 @@
 import asyncio
 from dataclasses import dataclass
-from crawl4ai import AsyncWebCrawler
+
 from bs4 import BeautifulSoup
+from crawl4ai import AsyncWebCrawler
 
 
 @dataclass

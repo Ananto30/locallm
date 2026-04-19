@@ -8,8 +8,9 @@ The core conversation logic is in orchestrator.py
 """
 
 import sys
-from orchestrator import Orchestrator
+
 from cli_display import CLIDisplay
+from orchestrator import Orchestrator
 
 
 class ChatApp:
@@ -18,7 +19,7 @@ class ChatApp:
     def __init__(self, model="qwen3.5:9b", use_rag: bool = False):
         """
         Initialize the chat app.
-        
+
         Args:
             model: The model to use
             use_rag: Whether to use RAG with vector DB (True) or raw data in messages (False)
@@ -31,10 +32,19 @@ class ChatApp:
         thinking_started = False
         content_started = False
         followup_started = False
-        
+
         for event in self.orchestrator.process_input(user_input):
             event_type = event.get("type")
             data = event.get("data")
+
+            if not event_type:
+                self.display.show_error("Received event without type")
+                continue
+            if not data:
+                self.display.show_error(
+                    f"Received event of type '{event_type}' without data"
+                )
+                continue
 
             if event_type == "turn":
                 self.display.display_turn(data)
@@ -52,7 +62,11 @@ class ChatApp:
                 self.display.display_content_chunk(data)
 
             elif event_type == "tool_calls":
-                self.display.display_stream_end() if (thinking_started or content_started) else None
+                (
+                    self.display.display_stream_end()
+                    if (thinking_started or content_started)
+                    else None
+                )
                 self.display.display_tool_calls(data)
 
             elif event_type == "tool_result":
@@ -112,7 +126,9 @@ class ChatApp:
                     continue
 
                 elif user_input.lower() == "/mode":
-                    mode = "RAG (Vector DB)" if self.orchestrator.use_rag else "Raw Data"
+                    mode = (
+                        "RAG (Vector DB)" if self.orchestrator.use_rag else "Raw Data"
+                    )
                     print(f"📊 Current mode: {mode}")
                     continue
 
@@ -120,6 +136,7 @@ class ChatApp:
                     self.orchestrator.use_rag = not self.orchestrator.use_rag
                     if self.orchestrator.use_rag:
                         from vector_store import get_vector_store
+
                         self.orchestrator.vector_store = get_vector_store()
                         print("✅ Switched to RAG mode (Vector DB)")
                     else:
@@ -138,13 +155,17 @@ class ChatApp:
 def main():
     """Entry point"""
     import argparse
-    
+
     parser = argparse.ArgumentParser(description="Interactive CLI Chat with RAG")
-    parser.add_argument("--model", default="qwen3.5:9b", help="Model to use (default: qwen3.5:9b)")
-    parser.add_argument("--no-rag", action="store_true", help="Disable RAG (use raw data in messages)")
-    
+    parser.add_argument(
+        "--model", default="qwen3.5:9b", help="Model to use (default: qwen3.5:9b)"
+    )
+    parser.add_argument(
+        "--no-rag", action="store_false", help="Disable RAG (use raw data in messages)"
+    )
+
     args = parser.parse_args()
-    
+
     # app = ChatApp(model='qwen3.5:4b', use_rag=True)  # RAG mode
     # app = ChatApp(model='qwen3.5:9b', use_rag=False)  # Raw mode
     app = ChatApp(model=args.model, use_rag=not args.no_rag)

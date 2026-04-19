@@ -1,12 +1,12 @@
 import asyncio
-from crawl4ai import AsyncWebCrawler
 import re
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
 from typing import Optional
+from urllib.parse import urlparse
+
+from crawl4ai import AsyncWebCrawler
 
 from google_search import crawl_google_search
-
 
 
 @dataclass
@@ -14,7 +14,7 @@ class ToolDefinition:
     """Tool definition for Ollama"""
 
     type: str = "function"
-    function: dict = None
+    function: dict | None = None
 
     def to_dict(self):
         return {"type": self.type, "function": self.function}
