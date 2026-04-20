@@ -97,6 +97,9 @@ Remember: Factual accuracy depends on proper citations. Users trust you to only 
 SYSTEM_RULES = """
 You MUST follow these rules strictly:
 
+## SEARCH
+- Only search the web if you don't have enough information to answer the question.
+
 ## CITATION AND LINK RULES
 - Only use URLs from actual search results or fetch operations. Never make up links.
 - Always cite sources with full URLs in brackets. Never cite without a URL.
@@ -157,19 +160,41 @@ class Orchestrator:
         yield Event(type="turn", data=self.turn_count).to_dict()
 
         try:
+            # Check vector DB first for existing knowledge
+            has_vector_db_knowledge = False
+            vector_db_context = None
+            if self.use_rag and self.vector_store:
+                vector_db_context = self._retrieve_vector_db_context(user_input)
+                has_vector_db_knowledge = vector_db_context is not None
+
             # Prepare messages with system rules injected on first turn
             messages_to_send = self.messages.copy()
             if self.turn_count == 1:
+                system_msg = SYSTEM_RULES
+                # Add vector DB context info if available
+                if has_vector_db_knowledge:
+                    system_msg += "\n\n⚠️ Use knowledge from provided context sources, search web only if needed."
                 messages_to_send = [
-                    Message(role="system", content=SYSTEM_RULES),
+                    Message(role="system", content=system_msg),
                     Message(role="user", content=user_input),
                 ]
+
+            # If vector DB has knowledge, inject it before allowing web search
+            if has_vector_db_knowledge and vector_db_context:
+                messages_to_send.append(
+                    Message(role="user", content=vector_db_context)
+                )
+
+            # Only enable web search tools if vector DB didn't have sufficient knowledge
+            tools_to_use = []
+            if not has_vector_db_knowledge:
+                tools_to_use = [web_search_tool, web_fetch_tool]
 
             # Call Ollama with streaming enabled
             stream = chat(
                 model=self.model,
                 messages=messages_to_send,
-                tools=[web_search_tool, web_fetch_tool],
+                tools=tools_to_use,
                 think=True,
                 stream=True,
             )
@@ -278,10 +303,14 @@ class Orchestrator:
                 # Either retrieve from vector DB (RAG) or use raw data
                 follow_up_messages = self._prepare_follow_up_messages()
 
+                # Check if we still need web search after tool calls
+                still_needs_search = not self._has_sufficient_vector_db_knowledge()
+                followup_tools = [web_search_tool, web_fetch_tool] if still_needs_search else []
+
                 follow_up_stream = chat(
                     model=self.model,
                     messages=follow_up_messages,
-                    tools=[web_search_tool, web_fetch_tool],
+                    tools=followup_tools,
                     think=False,
                     stream=True,
                 )
@@ -455,3 +484,87 @@ class Orchestrator:
 
         context += "\nUse this context to provide accurate, cited responses."
         return context
+
+    def _retrieve_vector_db_context(self, query: str) -> Optional[str]:
+        """
+        Retrieve context from vector DB for the given query.
+        Returns formatted context message if sufficient knowledge exists (similarity >= 0.5),
+        otherwise returns None to indicate web search is needed.
+        """
+        if not self.vector_store or not self.use_rag:
+            return None
+
+        try:
+            # Retrieve chunks with lower threshold to see what we have
+            relevant_chunks = self.vector_store.retrieve_relevant_chunks(
+                query=query,
+                num_results=5,
+                similarity_threshold=0.3,
+            )
+
+            if not relevant_chunks:
+                return None
+
+            # Filter for high-confidence matches (similarity >= 0.5)
+            high_confidence_chunks = [
+                chunk for chunk in relevant_chunks 
+                if chunk.get("similarity", 0) >= 0.5
+            ]
+
+            if not high_confidence_chunks:
+                # No high-confidence matches, need web search
+                return None
+
+            # Convert to ContextChunk objects
+            chunks: list[ContextChunk] = []
+            for chunk_dict in high_confidence_chunks:
+                chunk = ContextChunk(
+                    content=chunk_dict.get("content", ""),
+                    source=chunk_dict.get("source", "Unknown"),
+                    url=chunk_dict.get("url", ""),
+                    similarity=chunk_dict.get("similarity", 0),
+                    query=chunk_dict.get("query", ""),
+                    timestamp=chunk_dict.get("timestamp", ""),
+                )
+                chunks.append(chunk)
+
+            # Format and return context
+            context_msg = self._format_context_message(chunks)
+            if context_msg:
+                return "📚 **Knowledge Base Results:**\n\n" + context_msg
+            
+            return None
+
+        except Exception as e:
+            print(f"Error retrieving vector DB context: {e}")
+            return None
+
+    def _has_sufficient_vector_db_knowledge(self) -> bool:
+        """
+        Check if vector DB has sufficient knowledge to answer the current query.
+        Returns True if high-confidence matches exist, False otherwise.
+        """
+        if not self.vector_store or not self.use_rag or not self.current_query:
+            return False
+
+        try:
+            relevant_chunks = self.vector_store.retrieve_relevant_chunks(
+                query=self.current_query,
+                num_results=5,
+                similarity_threshold=0.3,
+            )
+
+            if not relevant_chunks:
+                return False
+
+            # Check if any high-confidence matches exist
+            high_confidence_chunks = [
+                chunk for chunk in relevant_chunks 
+                if chunk.get("similarity", 0) >= 0.5
+            ]
+
+            return len(high_confidence_chunks) > 0
+
+        except Exception as e:
+            print(f"Error checking vector DB knowledge: {e}")
+            return False

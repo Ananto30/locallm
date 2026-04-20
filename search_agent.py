@@ -4,9 +4,9 @@ from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlparse
 
-from crawl4ai import AsyncWebCrawler
+from crawl4ai import AsyncWebCrawler, CrawlerRunConfig, CacheMode
 
-from google_search import crawl_google_search
+from crawlers.google_search import crawl_google_search
 
 
 @dataclass
@@ -241,6 +241,28 @@ def extract_content_urls(text: str) -> list:
     return sort_urls_by_quality(valid_urls)
 
 
+crawler_config = CrawlerRunConfig(
+    # Exclude elements from markdown
+    excluded_tags=["nav", "footer", "aside"],
+    # only_text=True,
+    # css_selector="section.layout__main",
+    css_selector="body",
+    # target_elements=["section.layout__main"],
+    remove_forms=True,
+    ignore_body_visibility=False,
+    magic=True,
+    exclude_external_links=True,
+    # exclude_internal_links=True,
+    exclude_external_images=True,
+    exclude_all_images=True,
+    word_count_threshold=5,
+    max_retries=3,
+    cache_mode=CacheMode.DISABLED,
+    remove_overlay_elements=True,
+    remove_consent_popups=True,
+)
+
+
 def validate_url(url: str) -> bool:
     """
     Validate that URL is a proper, real URL format.
@@ -276,10 +298,15 @@ def validate_url(url: str) -> bool:
         return False
 
 
-def is_content_sufficient(content: str, min_length: int = 200) -> tuple[bool, str]:
+def is_content_sufficient(content: str, min_length: int = 150) -> tuple[bool, str]:
     """
     Check if content is sufficient and complete.
+    Adjusted for aggressive cleaning (magic=True + word_count_threshold).
+
     Returns (is_sufficient, quality_message)
+
+    Note: min_length reduced from 200 to 150 chars since aggressive cleaning
+    removes boilerplate, making valid pages shorter but denser.
     """
     if not content:
         return False, "No content found"
@@ -299,7 +326,7 @@ def is_content_sufficient(content: str, min_length: int = 200) -> tuple[bool, st
     if "Please enable JavaScript" in content or "JavaScript required" in content:
         return False, "Page requires JavaScript rendering (inaccessible)"
 
-    if len(content.split()) < 50:
+    if len(content.split()) < 40:
         return (
             False,
             f"Insufficient meaningful content (only {len(content.split())} words)",
@@ -308,7 +335,27 @@ def is_content_sufficient(content: str, min_length: int = 200) -> tuple[bool, st
     return True, "Content sufficient"
 
 
-async def deep_search_internet(query: str, max_pages: int = 3) -> SearchResponse:
+def distinct_urls(urls: list) -> list:
+    """
+    Return distinct URLs while preserving order.
+    If 2 urls are same except query params, keep the first one.
+    For now also ignore same domain
+    """
+    seen = set()
+    seen_domains = set()
+    distinct = []
+    for url in urls:
+        url_no_query = url.split("?")[0]
+        url_no_query = url_no_query.split("#")[0]  # Also remove fragments
+        domain = urlparse(url).netloc.replace("www.", "")
+        if url_no_query not in seen and domain not in seen_domains:
+            seen.add(url_no_query)
+            seen_domains.add(domain)
+            distinct.append(url)
+    return distinct
+
+
+async def deep_search_internet(query: str, max_pages: int) -> SearchResponse:
     """
     Fast search focused on getting real content, not meta pages.
     Uses multiple search strategies to find results.
@@ -329,8 +376,7 @@ async def deep_search_internet(query: str, max_pages: int = 3) -> SearchResponse
 
         try:
             search_result = await crawl_google_search(query)
-            for result in search_result:
-                found_urls.append(result.url)
+            found_urls = distinct_urls([r.url for r in search_result])
         except Exception as e:
             warnings.append(f"⚠️  Search failed: {str(e)}")
 
@@ -344,7 +390,7 @@ async def deep_search_internet(query: str, max_pages: int = 3) -> SearchResponse
         async with AsyncWebCrawler() as crawler:
             # Step 2: Visit top pages in parallel (fast and focused)
             async def fetch_page(url: str, index: int) -> Optional[PageFetchResult]:
-                """Fetch a single page asynchronously."""
+                """Fetch a single page asynchronously with aggressive content cleaning."""
                 if url in visited_urls:
                     return None
 
@@ -352,9 +398,9 @@ async def deep_search_internet(query: str, max_pages: int = 3) -> SearchResponse
 
                 try:
                     domain = urlparse(url).netloc.replace("www.", "")
-                    print(f"   📖 [{index}] Fetching {domain}...", flush=True)
+                    print(f"   📖 [{index}] Fetching {url}", flush=True)
 
-                    page_result = await crawler.arun(url=url, bypass_cache=True)
+                    page_result = await crawler.arun(url=url, config=crawler_config)
 
                     if page_result and page_result.markdown:
                         content = page_result.markdown
@@ -469,13 +515,14 @@ async def search_internet(query: str, num_results: int = 5) -> SearchResponse:
 async def fetch_content(url: str) -> FetchResponse:
     """
     Fetch and extract content from a URL using Crawl4AI.
+    Applies aggressive content cleaning to remove boilerplate.
     Validates that URL is real before fetching.
 
     Args:
         url: The URL to fetch (must be a real, valid URL)
 
     Returns:
-        FetchResponse with content, warnings, and completion status
+        FetchResponse with clean content, warnings, and completion status
     """
     # Validate URL first
     if not validate_url(url):
@@ -487,7 +534,7 @@ async def fetch_content(url: str) -> FetchResponse:
 
     try:
         async with AsyncWebCrawler() as crawler:
-            result = await crawler.arun(url=url)
+            result = await crawler.arun(url=url, config=crawler_config)
 
             if result and result.markdown:
                 source = urlparse(url).netloc.replace("www.", "") or url
@@ -539,11 +586,6 @@ def web_search(query: str) -> str:
         # Format result as string with warnings if needed
         output = ""
 
-        output += "📌 **CITATION RULES ENFORCED:**\n"
-        output += "  ✓ All links below are from actual search results\n"
-        output += "  ✓ No fabricated or made-up URLs\n"
-        output += "  ✓ All sources are verified and real\n\n"
-
         if result.warnings:
             output += "⚠️  **Search Quality Notice:**\n"
             for warning in result.warnings:
@@ -575,14 +617,10 @@ def web_fetch(url: str) -> str:
     - Reject any URL that looks suspicious or invalid
     """
     try:
-        result: FetchResponse = asyncio.run(fetch_content(url))
+        result = asyncio.run(fetch_content(url))
 
         # Format result as string with warnings if needed
         output = ""
-
-        output += "📌 **CITATION RULES ENFORCED:**\n"
-        output += f"  ✓ Fetching from verified URL: {url}\n"
-        output += "  ✓ Content properly attributed\n\n"
 
         if result.warnings:
             output += "⚠️  **Content Quality Notice:**\n"

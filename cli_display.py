@@ -52,9 +52,6 @@ class CLIDisplay:
     def display_content_warnings(self, tool_results: list):
         """Display content quality warnings at the start if any"""
         warnings = []
-        citation_notice = (
-            "✓ All links below are from verified search results - no fabricated URLs\n"
-        )
 
         for result in tool_results:
             if (
@@ -81,10 +78,6 @@ class CLIDisplay:
                 if warning.strip():
                     print(f"   {warning}")
             print()
-
-        # Always show citation notice
-        print("📌 **CITATION VERIFICATION:**")
-        print(f"   {citation_notice}")
 
     def extract_tool_content_warnings(self, tool_result: str) -> tuple[str, list]:
         """Extract warnings from tool result and return (clean_content, warnings)"""
